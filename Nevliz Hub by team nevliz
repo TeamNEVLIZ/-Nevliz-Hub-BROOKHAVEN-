@@ -21,8 +21,24 @@
     Discord: https://discord.gg/Wd87zYNrdR
 ]]
 
+local Players = game:GetService("Players")
+local TeleportService = game:GetService("TeleportService")
+
 local CONFIG = {
     Debug = true,
+    ScriptUrl = "https://vault.pandauth.com/vss/5f1adad06390c7e9",
+
+    -- Anti-crash / Download
+    HttpRetries = 3,
+    HttpRetryDelay = 1.5,
+    PreventDuplicateRun = true,
+
+    -- Rejoin automático (em caso de desconexão / erro de teleporte)
+    AutoRejoinOnDisconnect = true,
+    RejoinDelay = 4,
+    RejoinCooldown = 15,
+    MaxRejoinAttempts = 3,
+    QueueOnTeleport = true,
 }
 
 local function Log(level, message)
@@ -35,6 +51,161 @@ local function Log(level, message)
     end
 end
 
+-- Evita rodar o loader duas vezes no mesmo ciclo de vida
+if CONFIG.PreventDuplicateRun then
+    if getgenv and getgenv().__NEVLIZ_LOADER_RUNNING then
+        Log("WARN", "Loader já está em execução. Ignorando chamada duplicada.")
+        return
+    end
+    if getgenv then
+        getgenv().__NEVLIZ_LOADER_RUNNING = true
+    end
+end
+
+local function GetQueueTeleport()
+    if syn and type(syn.queue_on_teleport) == "function" then
+        return syn.queue_on_teleport
+    end
+    if type(queue_on_teleport) == "function" then
+        return queue_on_teleport
+    end
+    if queueonteleport and type(queueonteleport) == "function" then
+        return queueonteleport
+    end
+    return nil
+end
+
+local function QueueLoaderOnTeleport()
+    if not CONFIG.QueueOnTeleport then return end
+    local queueFn = GetQueueTeleport()
+    if not queueFn then return end
+
+    local payload = string.format([[
+        if getgenv then getgenv().__NEVLIZ_LOADER_RUNNING = nil end
+        local ok, err = pcall(function()
+            loadstring(game:HttpGet(%q, true))()
+        end)
+        if not ok then
+            warn("[TEAM NEVLIZ | ERROR] Falha no queue_on_teleport: " .. tostring(err))
+        end
+    ]], CONFIG.ScriptUrl)
+
+    pcall(queueFn, payload)
+end
+
+local function FetchWithRetry(codeUrl)
+    local lastErr = "Erro desconhecido"
+
+    for attempt = 1, CONFIG.HttpRetries do
+        local ok, result = pcall(function()
+            return game:HttpGet(codeUrl, true)
+        end)
+
+        if ok and type(result) == "string" and not result:match("^%s*$") then
+            -- Evita compilar páginas HTML de bloqueio/erro como se fossem Lua
+            local trimmed = result:match("^%s*(.-)%s*$")
+            if trimmed:sub(1, 1) == "<" and (trimmed:lower():find("<!doctype html") or trimmed:lower():find("<html")) then
+                lastErr = "Resposta HTML recebida (possível bloqueio ou rate-limit)."
+            else
+                return true, result
+            end
+        else
+            lastErr = tostring(result)
+        end
+
+        if attempt < CONFIG.HttpRetries then
+            Log("WARN", string.format("Tentativa %d/%d falhou (%s). Tentando novamente...", attempt, CONFIG.HttpRetries, lastErr))
+            task.wait(CONFIG.HttpRetryDelay * attempt)
+        end
+    end
+
+    return false, lastErr
+end
+
+local function RejoinServer(reason)
+    local localPlayer = Players.LocalPlayer
+    if not localPlayer then
+        Log("ERROR", "LocalPlayer indisponível para rejoin.")
+        return false
+    end
+
+    local g = getgenv and getgenv() or _G
+    local now = os.clock()
+    g.__NEVLIZ_REJOIN_ATTEMPTS = g.__NEVLIZ_REJOIN_ATTEMPTS or 0
+    g.__NEVLIZ_LAST_REJOIN = g.__NEVLIZ_LAST_REJOIN or 0
+
+    if g.__NEVLIZ_REJOIN_ATTEMPTS >= CONFIG.MaxRejoinAttempts then
+        Log("ERROR", "Limite de tentativas de rejoin atingido (" .. CONFIG.MaxRejoinAttempts .. ").")
+        return false
+    end
+
+    if (now - g.__NEVLIZ_LAST_REJOIN) < CONFIG.RejoinCooldown then
+        Log("WARN", "Rejoin em cooldown; aguardando para evitar loop.")
+        return false
+    end
+
+    g.__NEVLIZ_REJOIN_ATTEMPTS += 1
+    g.__NEVLIZ_LAST_REJOIN = now
+
+    Log("INFO", string.format("Rejoin (%d/%d) — Motivo: %s", g.__NEVLIZ_REJOIN_ATTEMPTS, CONFIG.MaxRejoinAttempts, tostring(reason)))
+
+    QueueLoaderOnTeleport()
+
+    local placeId = game.PlaceId
+    local jobId = game.JobId
+
+    local ok = pcall(function()
+        if jobId and jobId ~= "" then
+            TeleportService:TeleportToPlaceInstance(placeId, jobId, localPlayer)
+        else
+            TeleportService:Teleport(placeId, localPlayer)
+        end
+    end)
+
+    if not ok then
+        task.delay(2, function()
+            pcall(function()
+                TeleportService:Teleport(placeId, localPlayer)
+            end)
+        end)
+    end
+
+    return true
+end
+
+local function SetupAutoRejoin()
+    if not CONFIG.AutoRejoinOnDisconnect then return end
+
+    QueueLoaderOnTeleport()
+
+    local GuiService = game:GetService("GuiService")
+    local triggered = false
+
+    local function handleDisconnect(msg)
+        if triggered then return end
+        triggered = true
+        task.delay(CONFIG.RejoinDelay, function()
+            RejoinServer(msg or "Desconectado")
+        end)
+    end
+
+    pcall(function()
+        GuiService.ErrorMessageChanged:Connect(function(msg)
+            if msg and msg ~= "" then
+                handleDisconnect("ErrorMessage: " .. msg)
+            end
+        end)
+    end)
+
+    pcall(function()
+        TeleportService.TeleportInitFailed:Connect(function(player, teleportResult, errorMessage)
+            if player == Players.LocalPlayer then
+                handleDisconnect("TeleportInitFailed: " .. tostring(teleportResult) .. " (" .. tostring(errorMessage) .. ")")
+            end
+        end)
+    end)
+end
+
 local function SafeExecute(codeUrl)
     if type(codeUrl) ~= "string" or codeUrl == "" then
         Log("ERROR", "URL inválida.")
@@ -43,28 +214,26 @@ local function SafeExecute(codeUrl)
 
     Log("INFO", "Iniciando download...")
 
-    local success, code = pcall(function()
-        return game:HttpGet(codeUrl, true)
-    end)
-
+    local success, code = FetchWithRetry(codeUrl)
     if not success then
         Log("ERROR", "Falha no download: " .. tostring(code))
         return false
     end
 
-    if type(code) ~= "string" or code:match("^%s*$") then
-        Log("ERROR", "Conteúdo vazio ou inválido.")
+    Log("INFO", "Validando código...")
+
+    local loaderFn = loadstring or load
+    if type(loaderFn) ~= "function" then
+        Log("ERROR", "Executor sem loadstring/load.")
         return false
     end
 
-    Log("INFO", "Validando código...")
-
     local compileSuccess, compiled = pcall(function()
-        return loadstring(code)
+        return loaderFn(code)
     end)
 
     if not compileSuccess or type(compiled) ~= "function" then
-        Log("ERROR", "Falha na compilação.")
+        Log("ERROR", "Falha na compilação: " .. tostring(compiled))
         return false
     end
 
@@ -89,4 +258,5 @@ print("          TEAM NEVLIZ")
 print("          INITIALIZING")
 print("━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━")
 
-SafeExecute("https://vault.pandauth.com/vss/5f1adad06390c7e9")
+SetupAutoRejoin()
+SafeExecute(CONFIG.ScriptUrl)
